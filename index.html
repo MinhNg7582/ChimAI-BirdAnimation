@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Bird Animation</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #ffffff;
+            font-family: sans-serif;
+            user-select: none; 
+            -webkit-user-select: none;
+            -webkit-tap-highlight-color: transparent;
+            overscroll-behavior: none;
+        }
+        canvas {
+            display: block;
+            touch-action: none; 
+        }
+        .overlay {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #333;
+            pointer-events: none;
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+    <div class="overlay">
+        <p>- Tap to add one bird</p>
+        <p>- Hold down to create many birds</p>
+        <p>* 50 birds on default - 200 max birds on screen</p>
+        <p>- Birds start from middle of the screen</p>
+        <p>- Red Bird flies independently</p>
+    </div>
+    
+    <canvas id="flockCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('flockCanvas');
+        const ctx = canvas.getContext('2d');
+
+        let width, height;
+        let flock = [];
+        
+        // --- LOAD IMAGES ---
+        const birdImage = new Image();
+        birdImage.src = 'Regular-Bird.jpg'; 
+
+        const redBirdImage = new Image();
+        redBirdImage.src = 'Red-Bird.png'; 
+
+        // --- DETECT MOBILE ---
+        const isMobile = window.innerWidth < 768;
+
+        // --- CONFIGURATION ---
+        const CONFIG = {
+            maxBirdCount: 200,      // <--- NEW LIMIT
+            birdCount: isMobile ? 30 : 50,          
+            birdSize: 20,           
+            speedLimit: isMobile ? 2.25 : 1.5,
+            forceLimit: isMobile ? 0.15 : 0.1,
+            separationDist: 30,
+            neighborDist: 50,
+            mouseRepelDist: 150,
+        };
+
+        // --- RESIZE & HIGH DPI FIX ---
+        function resize() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = width * dpr;
+            canvas.height = height * dpr;
+            canvas.style.width = width + 'px';
+            canvas.style.height = height + 'px';
+            ctx.scale(dpr, dpr);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- INPUT HANDLING (HOLD TO SPAWN BIRD) ---
+        let mouse = { x: -1000, y: -1000 };
+        let spawnTimer = null; 
+
+        function spawnBirdAtCursor() {
+            // 1. Check if we have reached the limit
+            if (flock.length >= CONFIG.maxBirdCount) {
+                return; // Stop creating new birds
+            }
+
+            // 2. If valid mouse position, add bird
+            if (mouse.x > -500) {
+                let newBird = new Bird(mouse.x, mouse.y, birdImage);
+                flock.push(newBird);
+            }
+        }
+
+        // 1. Desktop Events
+        window.addEventListener('mousemove', (e) => {
+            mouse.x = e.clientX;
+            mouse.y = e.clientY;
+        });
+
+        window.addEventListener('mousedown', (e) => {
+            mouse.x = e.clientX;
+            mouse.y = e.clientY;
+            spawnBirdAtCursor();
+            if (!spawnTimer) {
+                spawnTimer = setInterval(spawnBirdAtCursor, 100); 
+            }
+        });
+
+        window.addEventListener('mouseup', () => {
+            if (spawnTimer) {
+                clearInterval(spawnTimer);
+                spawnTimer = null;
+            }
+        });
+        
+        window.addEventListener('mouseleave', () => {
+            if (spawnTimer) {
+                clearInterval(spawnTimer);
+                spawnTimer = null;
+            }
+        });
+
+        // 2. Mobile Events
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault(); 
+            const touch = e.touches[0];
+            mouse.x = touch.clientX;
+            mouse.y = touch.clientY;
+            spawnBirdAtCursor();
+            if (!spawnTimer) {
+                spawnTimer = setInterval(spawnBirdAtCursor, 100);
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            mouse.x = touch.clientX;
+            mouse.y = touch.clientY;
+        }, { passive: false });
+
+        canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            if (spawnTimer) {
+                clearInterval(spawnTimer);
+                spawnTimer = null;
+            }
+            mouse.x = -1000;
+            mouse.y = -1000;
+        });
+
+        // --- VECTOR CLASS ---
+        class Vector {
+            constructor(x, y) { this.x = x; this.y = y; }
+            add(v) { this.x += v.x; this.y += v.y; }
+            sub(v) { this.x -= v.x; this.y -= v.y; }
+            mult(n) { this.x *= n; this.y *= n; }
+            div(n) { this.x /= n; this.y /= n; }
+            mag() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+            normalize() {
+                let m = this.mag();
+                if (m !== 0) this.div(m);
+            }
+            limit(max) {
+                if (this.mag() > max) {
+                    this.normalize();
+                    this.mult(max);
+                }
+            }
+            static dist(v1, v2) { return Math.sqrt((v1.x - v2.x) ** 2 + (v1.y - v2.y) ** 2); }
+            static sub(v1, v2) { return new Vector(v1.x - v2.x, v1.y - v2.y); }
+        }
+
+        // --- BIRD CLASS ---
+        class Bird {
+            constructor(startX, startY, imageToUse) {
+                this.img = imageToUse || birdImage;
+                
+                if (startX !== undefined && startY !== undefined) {
+                    // Add a tiny random offset so they aren't strictly at distance 0
+                    this.position = new Vector(
+                        startX + (Math.random() - 0.01), 
+                        startY + (Math.random() - 0.01)
+                    );
+                } else {
+                    this.position = new Vector(Math.random() * width, Math.random() * height);
+                }
+
+                // "Start from the middle of the screen - Starburst" velocity logic
+                let angle = Math.random() * Math.PI * 2;
+                this.velocity = new Vector(Math.cos(angle), Math.sin(angle));
+                this.velocity.mult(CONFIG.speedLimit);
+                
+                this.acceleration = new Vector(0, 0);
+            }
+
+            flock(birds) {
+                let sep = this.separate(birds);
+                let ali = this.align(birds);
+                let coh = this.cohesion(birds);
+                let avd = this.avoidMouse();
+
+                sep.mult(1.5);
+                ali.mult(1.0);
+                coh.mult(1.0);
+                avd.mult(2.0);
+
+                this.applyForce(sep);
+                this.applyForce(ali);
+                this.applyForce(coh);
+                this.applyForce(avd);
+            }
+
+            applyForce(force) {
+                this.acceleration.add(force);
+            }
+
+            update() {
+                this.velocity.add(this.acceleration);
+                this.velocity.limit(CONFIG.speedLimit);
+                this.position.add(this.velocity);
+                this.acceleration.mult(0);
+
+                const margin = CONFIG.birdSize * 2;
+                if (this.position.x < -margin) this.position.x = width + margin;
+                if (this.position.y < -margin) this.position.y = height + margin;
+                if (this.position.x > width + margin) this.position.x = -margin;
+                if (this.position.y > height + margin) this.position.y = -margin;
+            }
+
+            draw() {
+                let angle = Math.atan2(this.velocity.y, this.velocity.x);
+                ctx.save();
+                ctx.translate(this.position.x, this.position.y);
+                ctx.rotate(angle + Math.PI / 2); 
+                const size = CONFIG.birdSize * 2; 
+                ctx.globalCompositeOperation = 'multiply';
+                ctx.drawImage(this.img, -size / 2, -size / 2, size, size);
+                ctx.restore();
+            }
+
+            separate(birds) {
+                let steer = new Vector(0, 0);
+                let count = 0;
+                for (let other of birds) {
+                    let d = Vector.dist(this.position, other.position);
+                    if ((d > 0) && (d < CONFIG.separationDist)) {
+                        let diff = Vector.sub(this.position, other.position);
+                        diff.normalize();
+                        diff.div(d);
+                        steer.add(diff);
+                        count++;
+                    }
+                }
+                if (count > 0) steer.div(count);
+                if (steer.mag() > 0) {
+                    steer.normalize();
+                    steer.mult(CONFIG.speedLimit);
+                    steer.sub(this.velocity);
+                    steer.limit(CONFIG.forceLimit);
+                }
+                return steer;
+            }
+
+            align(birds) {
+                let sum = new Vector(0, 0);
+                let count = 0;
+                for (let other of birds) {
+                    let d = Vector.dist(this.position, other.position);
+                    if ((d > 0) && (d < CONFIG.neighborDist)) {
+                        sum.add(other.velocity);
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    sum.div(count);
+                    sum.normalize();
+                    sum.mult(CONFIG.speedLimit);
+                    let steer = Vector.sub(sum, this.velocity);
+                    steer.limit(CONFIG.forceLimit);
+                    return steer;
+                }
+                return new Vector(0, 0);
+            }
+
+            cohesion(birds) {
+                let sum = new Vector(0, 0);
+                let count = 0;
+                for (let other of birds) {
+                    let d = Vector.dist(this.position, other.position);
+                    if ((d > 0) && (d < CONFIG.neighborDist)) {
+                        sum.add(other.position);
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    sum.div(count);
+                    return this.seek(sum);
+                }
+                return new Vector(0, 0);
+            }
+
+            seek(target) {
+                let desired = Vector.sub(target, this.position);
+                desired.normalize();
+                desired.mult(CONFIG.speedLimit);
+                let steer = Vector.sub(desired, this.velocity);
+                steer.limit(CONFIG.forceLimit);
+                return steer;
+            }
+
+            avoidMouse() {
+                let mouseVec = new Vector(mouse.x, mouse.y);
+                let d = Vector.dist(this.position, mouseVec);
+                if (d < CONFIG.mouseRepelDist) {
+                    let diff = Vector.sub(this.position, mouseVec);
+                    diff.normalize();
+                    diff.mult(CONFIG.speedLimit * 2);
+                    let steer = Vector.sub(diff, this.velocity);
+                    steer.limit(CONFIG.forceLimit * 2);
+                    return steer;
+                }
+                return new Vector(0, 0);
+            }
+        }
+
+        // --- RED BIRD CLASS ---
+        class IndependentBird extends Bird {
+            constructor(startX, startY, imageToUse) {
+                super(startX, startY, imageToUse);
+                this.lastChangeTime = Date.now();
+                this.currentDirectionForce = this.getRandomDirection();
+            }
+
+            getRandomDirection() {
+                let v = new Vector((Math.random() - 0.5), (Math.random() - 0.5));
+                v.normalize();
+                v.mult(0.1);
+                return v;
+            }
+
+            flock(birds) {
+                let avd = this.avoidMouse();
+                avd.mult(2.0);
+                this.applyForce(avd);
+
+                let now = Date.now();
+                if (now - this.lastChangeTime > 2000) {
+                    this.currentDirectionForce = this.getRandomDirection();
+                    this.lastChangeTime = now;
+                }
+                this.applyForce(this.currentDirectionForce);
+            }
+        }
+
+        function init() {
+            flock = [];
+            
+            let centerX = width / 2;
+            let centerY = height / 2;
+
+            // Create birds at CENTER
+            for (let i = 0; i < CONFIG.birdCount; i++) {
+                flock.push(new Bird(centerX, centerY, birdImage));
+            }
+            // Create red bird at CENTER
+            flock.push(new IndependentBird(centerX, centerY, redBirdImage));
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            ctx.clearRect(0, 0, width, height);
+
+            for (let bird of flock) {
+                bird.flock(flock);
+                bird.update();
+                bird.draw();
+            }
+        }
+
+        let imagesLoaded = 0;
+        function checkImages() {
+            imagesLoaded++;
+            if (imagesLoaded === 2) {
+                init();
+                animate();
+            }
+        }
+
+        birdImage.onload = checkImages;
+        redBirdImage.onload = checkImages;
+        
+        setTimeout(() => {
+            if (imagesLoaded < 2 && birdImage.complete && redBirdImage.complete) {
+                init();
+                animate();
+            }
+        }, 100);
+
+    </script>
+</body>
+</html>
